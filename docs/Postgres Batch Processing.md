@@ -46,7 +46,7 @@ flowchart TD
     style P fill:#d5f5e3,stroke:#239b56,color:#145a32
 ```
 
-## Agreed Processing Steps
+## Processing Steps
 
 1. **Batch collection:** Each worker collects up to 10 messages from its own internal queue.
 
@@ -60,7 +60,7 @@ flowchart TD
 
 6. **DLQ failure handling:** If DLQ publishing fails, the error is logged and processing continues. DLQ failure must not freeze or block the worker.
 
-7. **Kafka offset commit:** The worker commits the batch's Kafka offset only after processing all messages in that batch according to the agreed handling policy.
+7. **Kafka offset commit:** The worker commits the batch's Kafka offset only after processing all messages in that batch according to the handling policy.
 
 8. **Next batch:** After the offset commit, the worker moves on to collect and process the next batch.
 
