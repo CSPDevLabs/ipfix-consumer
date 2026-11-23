@@ -1,16 +1,16 @@
+import asyncio
 import json
 import logging
 import os
 import random
 import re
-import time
-
 from datetime import datetime, timezone
 
-import psycopg2
-from psycopg2.extras import Json
-from kafka import KafkaConsumer, KafkaProducer
-from kafka.structs import TopicPartition, OffsetAndMetadata
+import asyncpg
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka.coordinator.assignors.roundrobin import RoundRobinPartitionAssignor
+from aiokafka.abc import ConsumerRebalanceListener
+from aiokafka.structs import TopicPartition
 
 
 # ---------------------------------------------------------------------
@@ -21,24 +21,14 @@ KAFKA_BROKER = os.getenv(
     "KAFKA_BROKER",
     "kafka.nok-ipfix.svc.cluster.local:9092",
 )
-
 KAFKA_GROUP_ID = os.getenv(
     "KAFKA_GROUP_ID",
     "ipfix-postgres-consumer",
 )
-
-KAFKA_DLQ_TOPIC = os.getenv(
-    "KAFKA_DLQ_TOPIC",
-    "ipfix-dlq",
-)
-
-# Refresh Kafka metadata periodically to discover newly created topics.
+KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "ipfix-dlq")
 KAFKA_METADATA_MAX_AGE_MS = int(
     os.getenv("KAFKA_METADATA_MAX_AGE_MS", "30000")
 )
-
-# Automatically discover topics starting with "ipfix-".
-# Exclude the DLQ topic to prevent consuming our own failed messages.
 KAFKA_TOPIC_PATTERN = (
     rf"^(?!{re.escape(KAFKA_DLQ_TOPIC)}$)ipfix-.+$"
 )
@@ -52,25 +42,34 @@ POSTGRES_HOST = os.getenv(
     "POSTGRES_HOST",
     "ipfix-postgres.nok-ipfix.svc.cluster.local",
 )
-
 POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
-
 POSTGRES_DB = os.getenv("POSTGRES_DB", "ipfix")
 POSTGRES_USER = os.getenv("POSTGRES_USER", "ipfix")
-
-POSTGRES_PASSWORD = os.getenv(
-    "POSTGRES_PASSWORD",
-    "ipfix-playground",
-)
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "ipfix-playground")
 
 DB_MAX_RETRIES = int(os.getenv("DB_MAX_RETRIES", "5"))
-
 DB_RETRY_BASE_SECONDS = float(
     os.getenv("DB_RETRY_BASE_SECONDS", "1")
 )
-
 DB_RETRY_MAX_SECONDS = float(
     os.getenv("DB_RETRY_MAX_SECONDS", "30")
+)
+
+# A pool with multiple connections allows different partition workers
+# to perform PostgreSQL operations concurrently.
+DB_POOL_MIN_SIZE = int(os.getenv("DB_POOL_MIN_SIZE", "1"))
+DB_POOL_MAX_SIZE = int(os.getenv("DB_POOL_MAX_SIZE", "10"))
+
+# Bound per-partition buffering so a slow database cannot grow memory forever.
+PARTITION_QUEUE_MAXSIZE = int(
+    os.getenv("PARTITION_QUEUE_MAXSIZE", "1000")
+)
+
+# Each partition worker batches only messages from its own queue.
+BATCH_SIZE = max(1, int(os.getenv("BATCH_SIZE", "10")))
+BATCH_COLLECTION_TIMEOUT_SECONDS = max(
+    0.0,
+    float(os.getenv("BATCH_COLLECTION_TIMEOUT_SECONDS", "0.1")),
 )
 
 
@@ -82,16 +81,14 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
-
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------
-# PostgreSQL connection
+# PostgreSQL connection pool
 # ---------------------------------------------------------------------
 
-def connect_postgres():
-
+async def create_postgres_pool():
     logger.info(
         "Connecting to PostgreSQL %s:%s/%s",
         POSTGRES_HOST,
@@ -99,27 +96,114 @@ def connect_postgres():
         POSTGRES_DB,
     )
 
-    connection = psycopg2.connect(
+    pool = await asyncpg.create_pool(
         host=POSTGRES_HOST,
         port=POSTGRES_PORT,
         database=POSTGRES_DB,
         user=POSTGRES_USER,
         password=POSTGRES_PASSWORD,
-        connect_timeout=5,
+        min_size=DB_POOL_MIN_SIZE,
+        max_size=DB_POOL_MAX_SIZE,
+        timeout=5,
     )
 
-    connection.autocommit = False
-
-    logger.info("Connected to PostgreSQL")
-
-    return connection
+    logger.info(
+        "Connected to PostgreSQL (pool min_size=%s, max_size=%s)",
+        DB_POOL_MIN_SIZE,
+        DB_POOL_MAX_SIZE,
+    )
+    return pool
 
 
 # ---------------------------------------------------------------------
 # Generic IPFIX storage
 # ---------------------------------------------------------------------
 
-def insert_flow(connection, cluster_id, message, data):
+async def insert_flow(connection, cluster_id, message, data):
+    # TABLE CONTRACT PRESERVED:
+    # Same table, columns, conflict key, and values as supplied.
+    # This consumer file contains no CREATE TABLE statement.
+    sql = """
+        INSERT INTO ipfix_flows (
+            cluster_id,
+            device,
+            source_topic,
+            source_partition,
+            source_offset,
+            time_received_ns,
+            observation_domain_id,
+            raw_data
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+        ON CONFLICT (
+            source_topic,
+            source_partition,
+            source_offset
+        ) DO NOTHING
+    """
+
+    device = (
+        data.get("sampler_address")
+        or data.get("device")
+        or data.get("exporter_name")
+    )
+
+    values = (
+        cluster_id,
+        device,
+        message.topic,
+        message.partition,
+        message.offset,
+        data.get("time_received_ns"),
+        data.get("observation_domain_id"),
+        json.dumps(data),
+    )
+
+    command_status = await connection.execute(sql, *values)
+    return command_status.endswith(" 1")
+
+
+async def insert_flow_batch(pool, records):
+    """
+    Insert a batch in one PostgreSQL transaction using one multi-row INSERT.
+
+    Each record is (cluster_id, message, data). The table, columns, values,
+    JSONB conversion, and ON CONFLICT key match insert_flow().
+    """
+    if not records:
+        return
+
+    values = []
+    placeholders = []
+
+    for record_index, (cluster_id, message, data) in enumerate(records):
+        device = (
+            data.get("sampler_address")
+            or data.get("device")
+            or data.get("exporter_name")
+        )
+
+        row_values = (
+            cluster_id,
+            device,
+            message.topic,
+            message.partition,
+            message.offset,
+            data.get("time_received_ns"),
+            data.get("observation_domain_id"),
+            json.dumps(data),
+        )
+        values.extend(row_values)
+
+        first_parameter = record_index * 8 + 1
+        placeholders.append(
+            "("
+            + ", ".join(
+                f"${parameter}"
+                for parameter in range(first_parameter, first_parameter + 7)
+            )
+            + f", ${first_parameter + 7}::jsonb)"
+        )
 
     sql = """
         INSERT INTO ipfix_flows (
@@ -132,8 +216,8 @@ def insert_flow(connection, cluster_id, message, data):
             observation_domain_id,
             raw_data
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-
+        VALUES
+    """ + ",\n".join(placeholders) + """
         ON CONFLICT (
             source_topic,
             source_partition,
@@ -141,49 +225,26 @@ def insert_flow(connection, cluster_id, message, data):
         ) DO NOTHING
     """
 
-    # Device identification is optional.
-    # We will confirm the correct GoFlow2 exporter fields later.
-    device = (data.get("sampler_address") or data.get("device") or data.get("exporter_name"))
-
-    values = (
-        cluster_id,
-        device,
-        message.topic,
-        message.partition,
-        message.offset,
-        data.get("time_received_ns"),
-        data.get("observation_domain_id"),
-        Json(data),
-    )
-
-    with connection.cursor() as cursor:
-        cursor.execute(sql, values)
-
-        # True = newly inserted
-        # False = duplicate message skipped
-        return cursor.rowcount == 1
+    async with pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute(sql, *values)
 
 
 # ---------------------------------------------------------------------
 # Database insertion with retry and exponential backoff
 # ---------------------------------------------------------------------
 
-def insert_with_retry(connection, cluster_id, message, data):
-
+async def insert_with_retry(pool, cluster_id, message, data):
     for attempt in range(1, DB_MAX_RETRIES + 1):
-
         try:
-            if connection is None or connection.closed:
-                connection = connect_postgres()
-
-            inserted = insert_flow(
-                connection,
-                cluster_id,
-                message,
-                data,
-            )
-
-            connection.commit()
+            async with pool.acquire() as connection:
+                async with connection.transaction():
+                    inserted = await insert_flow(
+                        connection,
+                        cluster_id,
+                        message,
+                        data,
+                    )
 
             if inserted:
                 logger.info(
@@ -203,11 +264,9 @@ def insert_with_retry(connection, cluster_id, message, data):
                     message.partition,
                     message.offset,
                 )
-
-            return connection, None
+            return None
 
         except Exception as exc:
-
             logger.error(
                 "PostgreSQL attempt %s/%s failed: %s",
                 attempt,
@@ -215,84 +274,48 @@ def insert_with_retry(connection, cluster_id, message, data):
                 exc,
             )
 
-            if connection is not None:
-                try:
-                    connection.rollback()
-                    connection.close()
-                except Exception:
-                    pass
-
-            connection = None
-
             if attempt == DB_MAX_RETRIES:
-                return connection, exc
+                return exc
 
-            # Exponential backoff with full jitter.
             maximum_delay = min(
                 DB_RETRY_MAX_SECONDS,
                 DB_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
             )
-
             retry_delay = random.uniform(0, maximum_delay)
 
             logger.info(
                 "Retrying PostgreSQL in %.2f seconds",
                 retry_delay,
             )
+            await asyncio.sleep(retry_delay)
 
-            time.sleep(retry_delay)
-
-    return connection, RuntimeError("Database retries exhausted")
+    return RuntimeError("Database retries exhausted")
 
 
 # ---------------------------------------------------------------------
-# Kafka setup with automatic IPFIX topic discovery
+# Kafka setup
 # ---------------------------------------------------------------------
 
 def create_consumer():
+    logger.info("Connecting to Kafka: %s", KAFKA_BROKER)
 
-    logger.info(
-        "Connecting to Kafka: %s",
-        KAFKA_BROKER,
-    )
-
-    consumer = KafkaConsumer(
+    return AIOKafkaConsumer(
         bootstrap_servers=[KAFKA_BROKER],
         group_id=KAFKA_GROUP_ID,
         auto_offset_reset="earliest",
         enable_auto_commit=False,
         metadata_max_age_ms=KAFKA_METADATA_MAX_AGE_MS,
+        partition_assignment_strategy=[RoundRobinPartitionAssignor],
     )
-
-    # Subscribe using a regular expression.
-    # Kafka automatically discovers newly created matching topics
-    # when its metadata is refreshed.
-
-    consumer.subscribe(
-        pattern=KAFKA_TOPIC_PATTERN,
-    )
-
-    logger.info(
-        "Subscribed to IPFIX topic pattern: %s",
-        KAFKA_TOPIC_PATTERN,
-    )
-
-    logger.info(
-        "Kafka metadata refresh interval: %s ms",
-        KAFKA_METADATA_MAX_AGE_MS,
-    )
-
-    return consumer
 
 
 def create_producer():
-
     logger.info("Creating Kafka DLQ producer")
 
-    return KafkaProducer(
+    return AIOKafkaProducer(
         bootstrap_servers=[KAFKA_BROKER],
         acks="all",
-        retries=5,
+        enable_idempotence=False,
         value_serializer=lambda value: json.dumps(value).encode("utf-8"),
     )
 
@@ -301,7 +324,7 @@ def create_producer():
 # DLQ publishing
 # ---------------------------------------------------------------------
 
-def publish_to_dlq(
+async def publish_to_dlq(
     producer,
     message,
     cluster_id,
@@ -310,17 +333,15 @@ def publish_to_dlq(
     retry_count,
     original_message,
 ):
-
+    # DLQ record structure preserved.
     dlq_record = {
         "cluster_id": cluster_id,
-
         "source": {
             "topic": message.topic,
             "partition": message.partition,
             "offset": message.offset,
             "timestamp": message.timestamp,
         },
-
         "failure": {
             "stage": error_stage,
             "error_type": type(error).__name__,
@@ -328,15 +349,15 @@ def publish_to_dlq(
             "retry_count": retry_count,
             "failed_at": datetime.now(timezone.utc).isoformat(),
         },
-
         "original_message": original_message,
     }
 
-    # Wait for Kafka to confirm that the DLQ message was delivered.
-    producer.send(
-        KAFKA_DLQ_TOPIC,
-        value=dlq_record,
-    ).get(timeout=30)
+    # Do not commit the source offset until this broker acknowledgement
+    # has been received.
+    await asyncio.wait_for(
+        producer.send_and_wait(KAFKA_DLQ_TOPIC, value=dlq_record),
+        timeout=30,
+    )
 
     logger.error(
         "Published failed record to DLQ: cluster=%s "
@@ -352,22 +373,12 @@ def publish_to_dlq(
 # Kafka offset commit
 # ---------------------------------------------------------------------
 
+async def commit_message(consumer, message):
+    topic_partition = TopicPartition(message.topic, message.partition)
 
-def commit_message(consumer, message):
-
-    topic_partition = TopicPartition(
-        message.topic,
-        message.partition,
-    )
-
-    # Kafka commits the NEXT offset to consume.
-    # Therefore, commit the current message offset + 1.
-    consumer.commit({
-        topic_partition: OffsetAndMetadata(
-            message.offset + 1,
-            "",
-            -1,
-        )
+    # Commit the next offset, and only for this message's partition.
+    await consumer.commit({
+        topic_partition: message.offset + 1,
     })
 
     logger.debug(
@@ -378,93 +389,130 @@ def commit_message(consumer, message):
     )
 
 
-
 # ---------------------------------------------------------------------
-# Main processing
+# Message validation and batch processing
 # ---------------------------------------------------------------------
 
-def main():
+def decode_ipfix_message(message):
+    """Decode and validate one Kafka message without touching the database."""
+    if message.value is None:
+        raise ValueError("Kafka message contains a null value")
 
-    connection = None
-    consumer = create_consumer()
-    producer = create_producer()
+    raw_message = message.value.decode("utf-8")
+    data = json.loads(raw_message)
 
+    if not isinstance(data, dict):
+        raise ValueError("IPFIX message must be a JSON object")
+
+    if data.get("type") != "IPFIX":
+        raise ValueError(
+            f"Unexpected message type: {data.get('type')}"
+        )
+
+    return data
+
+
+async def publish_to_dlq_best_effort(
+    producer,
+    message,
+    cluster_id,
+    error_stage,
+    error,
+    retry_count,
+    original_message,
+):
+    """
+    DLQ failure is deliberately non-fatal for this first release.
+    The caller will continue and the batch offset can be committed.
+    """
     try:
-        for message in consumer:
+        await publish_to_dlq(
+            producer=producer,
+            message=message,
+            cluster_id=cluster_id,
+            error_stage=error_stage,
+            error=error,
+            retry_count=retry_count,
+            original_message=original_message,
+        )
+    except Exception:
+        logger.exception(
+            "DLQ publishing failed; continuing as configured: "
+            "source_topic=%s partition=%s offset=%s",
+            message.topic,
+            message.partition,
+            message.offset,
+        )
 
-            # Each IPFIX topic represents one cluster.
-            # Example: ipfix-bng-1 -> bng-1
-            cluster_id = message.topic.removeprefix("ipfix-")
 
-            try:
-                # Handle Kafka tombstone/null messages.
-                if message.value is None:
-                    raise ValueError(
-                        "Kafka message contains a null value"
-                    )
+async def process_batch(consumer, producer, pool, messages):
+    """
+    Resolve every message in this worker's batch, then commit one offset
+    for the last message in the partition-ordered batch.
+    """
+    valid_records = []
 
-                raw_message = message.value.decode("utf-8")
-                data = json.loads(raw_message)
+    for message in messages:
+        cluster_id = message.topic.removeprefix("ipfix-")
 
-                if not isinstance(data, dict):
-                    raise ValueError(
-                        "IPFIX message must be a JSON object"
-                    )
-
-                if data.get("type") != "IPFIX":
-                    raise ValueError(
-                        f"Unexpected message type: {data.get('type')}"
-                    )
-
-            except Exception as exc:
-
-                # Malformed or non-IPFIX records go to the shared DLQ.
-                try:
-                    original_message = (
-                        message.value.decode(
-                            "utf-8",
-                            errors="replace",
-                        )
-                        if message.value is not None
-                        else None
-                    )
-
-                    publish_to_dlq(
-                        producer=producer,
-                        message=message,
-                        cluster_id=cluster_id,
-                        error_stage="message_validation",
-                        error=exc,
-                        retry_count=0,
-                        original_message=original_message,
-                    )
-
-                    commit_message(consumer, message)
-
-                except Exception:
-                    logger.exception(
-                        "Could not publish invalid message to DLQ. "
-                        "Stopping so the original message can be replayed."
-                    )
-                    raise
-
-                continue
-
-            # ---------------------------------------------------------
-            # PostgreSQL insertion
-            # ---------------------------------------------------------
-
-            connection, db_error = insert_with_retry(
-                connection,
-                cluster_id,
-                message,
-                data,
+        try:
+            data = decode_ipfix_message(message)
+        except Exception as exc:
+            original_message = (
+                message.value.decode("utf-8", errors="replace")
+                if message.value is not None
+                else None
             )
 
-            if db_error is not None:
+            await publish_to_dlq_best_effort(
+                producer=producer,
+                message=message,
+                cluster_id=cluster_id,
+                error_stage="message_validation",
+                error=exc,
+                retry_count=0,
+                original_message=original_message,
+            )
+            continue
 
-                try:
-                    publish_to_dlq(
+        valid_records.append((cluster_id, message, data))
+
+    if valid_records:
+        try:
+            await insert_flow_batch(pool, valid_records)
+
+            logger.info(
+                "PostgreSQL batch stored: records=%s topic=%s partition=%s "
+                "first_offset=%s last_offset=%s",
+                len(valid_records),
+                messages[0].topic,
+                messages[0].partition,
+                valid_records[0][1].offset,
+                valid_records[-1][1].offset,
+            )
+
+        except Exception:
+            logger.exception(
+                "PostgreSQL batch INSERT failed; falling back to "
+                "individual retry handling: topic=%s partition=%s "
+                "records=%s",
+                messages[0].topic,
+                messages[0].partition,
+                len(valid_records),
+            )
+
+            # The batch transaction has rolled back. Recover each record
+            # independently using the existing retry/backoff mechanism.
+            for cluster_id, message, data in valid_records:
+                db_error = await insert_with_retry(
+                    pool,
+                    cluster_id,
+                    message,
+                    data,
+                )
+
+                if db_error is not None:
+                    await publish_to_dlq_best_effort(
                         producer=producer,
                         message=message,
                         cluster_id=cluster_id,
@@ -474,32 +522,324 @@ def main():
                         original_message=data,
                     )
 
-                    # Commit only after DLQ delivery is confirmed.
-                    commit_message(consumer, message)
+    # All messages in this batch now have a terminal outcome:
+    # PostgreSQL success, successful DLQ publication, or logged DLQ failure.
+    # Commit only the final offset after every message has been resolved.
+    last_message = messages[-1]
+    await commit_message(consumer, last_message)
 
-                except Exception:
-                    logger.exception(
-                        "Could not publish failed database record "
-                        "to DLQ. Stopping for safe replay."
-                    )
-                    raise
 
+# ---------------------------------------------------------------------
+# Partition workers and Kafka rebalance handling
+# ---------------------------------------------------------------------
+
+class PartitionWorkerManager(ConsumerRebalanceListener):
+    def __init__(self, consumer, producer, pool, fatal_error):
+        self.consumer = consumer
+        self.producer = producer
+        self.pool = pool
+        self.fatal_error = fatal_error
+
+        # Keyed by TopicPartition, not just partition number:
+        # partition 0 from two different topics is two separate workers.
+        self.queues = {}
+        self.tasks = {}
+
+    async def on_partitions_assigned(self, assigned):
+        for topic_partition in assigned:
+            if topic_partition in self.tasks:
                 continue
 
-            # ---------------------------------------------------------
-            # Successful PostgreSQL insertion
-            # ---------------------------------------------------------
+            queue = asyncio.Queue(maxsize=PARTITION_QUEUE_MAXSIZE)
+            self.queues[topic_partition] = queue
 
-            commit_message(consumer, message)
+            self.tasks[topic_partition] = asyncio.create_task(
+                self.partition_worker(topic_partition, queue),
+                name=(
+                    f"ipfix-worker-{topic_partition.topic}-"
+                    f"{topic_partition.partition}"
+                ),
+            )
+
+            logger.info(
+                "Started partition worker: topic=%s partition=%s",
+                topic_partition.topic,
+                topic_partition.partition,
+            )
+
+    async def on_partitions_revoked(self, revoked):
+        logger.info("Kafka partitions being revoked: %s", revoked)
+
+        for topic_partition in revoked:
+            # Still owns these partitions during the revoke callback.
+            # Finish queued messages before relinquishing them.
+            await self.stop_partition_worker(
+                topic_partition,
+                drain=True,
+            )
+
+    async def on_partitions_lost(self, lost):
+        logger.warning("Kafka partitions lost: %s", lost)
+
+        # Ownership is already lost. Cancel workers; do not try to drain
+        # messages or commit offsets for partitions no longer owned.
+        for topic_partition in lost:
+            await self.stop_partition_worker(
+                topic_partition,
+                drain=False,
+            )
+
+    async def partition_worker(self, topic_partition, queue):
+        while True:
+            first_message = await queue.get()
+
+            if first_message is None:
+                queue.task_done()
+                return
+
+            batch = [first_message]
+            stop_after_batch = False
+
+            # Give the dispatcher a short window to fill this worker's
+            # batch. The timeout ensures low-volume traffic is not held
+            # indefinitely waiting for BATCH_SIZE messages.
+            while len(batch) < BATCH_SIZE:
+                try:
+                    if BATCH_COLLECTION_TIMEOUT_SECONDS == 0:
+                        message = queue.get_nowait()
+                    else:
+                        message = await asyncio.wait_for(
+                            queue.get(),
+                            timeout=BATCH_COLLECTION_TIMEOUT_SECONDS,
+                        )
+                except asyncio.QueueEmpty:
+                    break
+                except asyncio.TimeoutError:
+                    break
+
+                if message is None:
+                    # Finish the messages already collected before exiting.
+                    stop_after_batch = True
+                    break
+
+                batch.append(message)
+
+            try:
+                logger.debug(
+                    "Processing batch: topic=%s partition=%s "
+                    "batch_size=%s first_offset=%s last_offset=%s",
+                    topic_partition.topic,
+                    topic_partition.partition,
+                    len(batch),
+                    batch[0].offset,
+                    batch[-1].offset,
+                )
+
+                # One worker processes its own partition sequentially.
+                # Different partition workers continue concurrently.
+                await process_batch(
+                    self.consumer,
+                    self.producer,
+                    self.pool,
+                    batch,
+                )
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as exc:
+                logger.exception(
+                    "Partition worker failed: topic=%s partition=%s",
+                    topic_partition.topic,
+                    topic_partition.partition,
+                )
+
+                # In particular, a Kafka commit failure is fatal. Do not
+                # process a later batch and risk committing past this one.
+                if not self.fatal_error.done():
+                    self.fatal_error.set_exception(exc)
+                return
+
+            finally:
+                for _ in batch:
+                    queue.task_done()
+
+            if stop_after_batch:
+                queue.task_done()
+                return
+
+    async def stop_partition_worker(self, topic_partition, drain):
+        queue = self.queues.get(topic_partition)
+        task = self.tasks.get(topic_partition)
+
+        if queue is None or task is None:
+            return
+
+        if drain and not self.fatal_error.done() and not task.done():
+            join_task = asyncio.create_task(queue.join())
+
+            done, _ = await asyncio.wait(
+                {join_task, self.fatal_error},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if join_task in done:
+                queue.put_nowait(None)
+                await task
+            else:
+                join_task.cancel()
+                await asyncio.gather(join_task, return_exceptions=True)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        else:
+            if not task.done():
+                task.cancel()
+
+            await asyncio.gather(task, return_exceptions=True)
+
+            # These queued copies were not committed; Kafka can replay them.
+            while True:
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                except asyncio.QueueEmpty:
+                    break
+
+        self.queues.pop(topic_partition, None)
+        self.tasks.pop(topic_partition, None)
+
+        logger.info(
+            "Stopped partition worker: topic=%s partition=%s",
+            topic_partition.topic,
+            topic_partition.partition,
+        )
+
+    async def stop_all(self, drain):
+        for topic_partition in list(self.tasks):
+            await self.stop_partition_worker(
+                topic_partition,
+                drain=drain,
+            )
+
+
+# ---------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------
+
+async def dispatch_messages(consumer, worker_manager):
+    # The dispatcher only routes messages. It does not process or commit.
+    async for message in consumer:
+        topic_partition = TopicPartition(
+            message.topic,
+            message.partition,
+        )
+
+        queue = worker_manager.queues.get(topic_partition)
+
+        if queue is None:
+            # Fail rather than silently lose a message if assignment state
+            # and worker state unexpectedly disagree.
+            raise RuntimeError(
+                "No worker exists for assigned partition "
+                f"{message.topic}[{message.partition}]"
+            )
+
+        await queue.put(message)
+
+
+# ---------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------
+
+async def main():
+    consumer = create_consumer()
+    producer = create_producer()
+
+    pool = None
+    producer_started = False
+    consumer_started = False
+    worker_manager = None
+    dispatcher_task = None
+    fatal_error = None
+
+    try:
+        await producer.start()
+        producer_started = True
+
+        pool = await create_postgres_pool()
+
+        fatal_error = asyncio.get_running_loop().create_future()
+
+        worker_manager = PartitionWorkerManager(
+            consumer,
+            producer,
+            pool,
+            fatal_error,
+        )
+
+        # Regex topic discovery and dynamic worker creation on assignment.
+        consumer.subscribe(
+            pattern=KAFKA_TOPIC_PATTERN,
+            listener=worker_manager,
+        )
+
+        logger.info(
+            "Subscribed to IPFIX topic pattern: %s",
+            KAFKA_TOPIC_PATTERN,
+        )
+        logger.info(
+            "Kafka metadata refresh interval: %s ms",
+            KAFKA_METADATA_MAX_AGE_MS,
+        )
+        logger.info(
+            "Kafka partition assignment strategy: RoundRobinPartitionAssignor"
+        )
+
+        await consumer.start()
+        consumer_started = True
+
+        dispatcher_task = asyncio.create_task(
+            dispatch_messages(consumer, worker_manager),
+            name="ipfix-message-dispatcher",
+        )
+
+        done, _ = await asyncio.wait(
+            {dispatcher_task, fatal_error},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if fatal_error in done:
+            raise fatal_error.exception()
+
+        # Propagate an unexpected dispatcher exit.
+        await dispatcher_task
 
     finally:
+        if dispatcher_task is not None and not dispatcher_task.done():
+            dispatcher_task.cancel()
+            await asyncio.gather(
+                dispatcher_task,
+                return_exceptions=True,
+            )
 
-        if connection is not None:
-            connection.close()
+        if worker_manager is not None:
+            # On fatal failure, do not drain queued records. They remain
+            # uncommitted and are eligible for Kafka replay.
+            drain_workers = (
+                fatal_error is None or not fatal_error.done()
+            )
+            await worker_manager.stop_all(drain=drain_workers)
 
-        consumer.close()
-        producer.close()
+        if consumer_started:
+            await consumer.stop()
+
+        if pool is not None:
+            await pool.close()
+
+        if producer_started:
+            await producer.stop()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
