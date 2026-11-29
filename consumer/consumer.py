@@ -72,6 +72,10 @@ BATCH_COLLECTION_TIMEOUT_SECONDS = max(
     float(os.getenv("BATCH_COLLECTION_TIMEOUT_SECONDS", "0.1")),
 )
 
+# Startup dependency retry configuration
+STARTUP_MAX_ATTEMPTS = 3
+STARTUP_RETRY_DELAY_SECONDS = 5
+
 
 # ---------------------------------------------------------------------
 # Logging
@@ -83,6 +87,58 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------
+# Kubernetes health checks
+# ---------------------------------------------------------------------
+
+HEALTH_PORT = int(os.getenv("HEALTH_PORT", "8080"))
+HEALTH_READY = False
+HEALTH_SHUTTING_DOWN = False
+
+async def health_check_handler(reader, writer):
+    try:
+        request = await asyncio.wait_for(
+            reader.readline(),
+            timeout=2,
+        )
+
+        parts = request.decode("utf-8").strip().split()
+
+        if len(parts) < 2:
+            status = "400 Bad Request"
+        elif parts[1] == "/health/live":
+            status = "200 OK"
+        elif parts[1] == "/health/ready":
+            status = (
+                "200 OK"
+                if HEALTH_READY and not HEALTH_SHUTTING_DOWN
+                else "503 Service Unavailable"
+            )
+        else:
+            status = "404 Not Found"
+
+        body = b"OK\n" if status == "200 OK" else b"NOT READY\n"
+
+        response = (
+            f"HTTP/1.1 {status}\r\n"
+            "Content-Type: text/plain\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("utf-8") + body
+
+        writer.write(response)
+        await writer.drain()
+
+    except (asyncio.TimeoutError, ConnectionError):
+        pass
+
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass
 
 # ---------------------------------------------------------------------
 # PostgreSQL connection pool
@@ -308,6 +364,44 @@ def create_consumer():
         partition_assignment_strategy=[RoundRobinPartitionAssignor],
     )
 
+
+# ---------------------------------------------------------------------
+# Startup retry helper
+# ---------------------------------------------------------------------
+
+async def start_with_retry(operation_name, operation):
+    for attempt in range(1, STARTUP_MAX_ATTEMPTS + 1):
+        try:
+            logger.info(
+                "Startup: %s (attempt %s/%s)",
+                operation_name,
+                attempt,
+                STARTUP_MAX_ATTEMPTS,
+            )
+
+            result = await operation()
+
+            logger.info("Startup successful: %s", operation_name)
+            return result
+
+        except Exception:
+            logger.exception(
+                "Startup failed: %s (attempt %s/%s)",
+                operation_name,
+                attempt,
+                STARTUP_MAX_ATTEMPTS,
+            )
+
+            if attempt == STARTUP_MAX_ATTEMPTS:
+                raise
+
+            logger.info(
+                "Retrying %s in %s seconds",
+                operation_name,
+                STARTUP_RETRY_DELAY_SECONDS,
+            )
+
+            await asyncio.sleep(STARTUP_RETRY_DELAY_SECONDS)
 
 def create_producer():
     logger.info("Creating Kafka DLQ producer")
@@ -753,6 +847,10 @@ async def dispatch_messages(consumer, worker_manager):
 # ---------------------------------------------------------------------
 
 async def main():
+    global HEALTH_READY, HEALTH_SHUTTING_DOWN
+    HEALTH_READY = False
+    HEALTH_SHUTTING_DOWN = False
+
     consumer = create_consumer()
     producer = create_producer()
 
@@ -762,12 +860,25 @@ async def main():
     worker_manager = None
     dispatcher_task = None
     fatal_error = None
+    health_server = None
 
     try:
+        health_server = await asyncio.start_server(
+            health_check_handler,
+            "0.0.0.0",
+            HEALTH_PORT,
+        )
+        
+        logger.info("Health server listening on port %s", HEALTH_PORT)
+        
+        # Kafka producer: direct startup, no application-level retry.
         await producer.start()
         producer_started = True
 
-        pool = await create_postgres_pool()
+        pool = await start_with_retry(
+            "PostgreSQL connection pool",
+            create_postgres_pool,
+        )
 
         fatal_error = asyncio.get_running_loop().create_future()
 
@@ -796,6 +907,7 @@ async def main():
             "Kafka partition assignment strategy: RoundRobinPartitionAssignor"
         )
 
+        # Kafka consumer: direct startup, no application-level retry.
         await consumer.start()
         consumer_started = True
 
@@ -803,6 +915,9 @@ async def main():
             dispatch_messages(consumer, worker_manager),
             name="ipfix-message-dispatcher",
         )
+
+        HEALTH_READY = True
+        logger.info("IPFIX consumer is ready")
 
         done, _ = await asyncio.wait(
             {dispatcher_task, fatal_error},
@@ -816,6 +931,8 @@ async def main():
         await dispatcher_task
 
     finally:
+        HEALTH_READY = False
+        HEALTH_SHUTTING_DOWN = True
         if dispatcher_task is not None and not dispatcher_task.done():
             dispatcher_task.cancel()
             await asyncio.gather(
@@ -839,6 +956,10 @@ async def main():
 
         if producer_started:
             await producer.stop()
+        
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
 
 
 if __name__ == "__main__":
