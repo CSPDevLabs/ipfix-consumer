@@ -5,7 +5,6 @@ import os
 import random
 import re
 from datetime import datetime, timezone
-
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.coordinator.assignors.roundrobin import RoundRobinPartitionAssignor
@@ -95,6 +94,7 @@ HEALTH_PORT = int(os.getenv("HEALTH_PORT", "8080"))
 HEALTH_READY = False
 HEALTH_SHUTTING_DOWN = False
 
+
 async def health_check_handler(reader, writer):
     try:
         request = await asyncio.wait_for(
@@ -140,9 +140,11 @@ async def health_check_handler(reader, writer):
         except ConnectionError:
             pass
 
+
 # ---------------------------------------------------------------------
 # PostgreSQL connection pool
 # ---------------------------------------------------------------------
+
 
 async def create_postgres_pool():
     logger.info(
@@ -174,6 +176,7 @@ async def create_postgres_pool():
 # ---------------------------------------------------------------------
 # Generic IPFIX storage
 # ---------------------------------------------------------------------
+
 
 async def insert_flow(connection, cluster_id, message, data):
     # TABLE CONTRACT PRESERVED:
@@ -290,6 +293,7 @@ async def insert_flow_batch(pool, records):
 # Database insertion with retry and exponential backoff
 # ---------------------------------------------------------------------
 
+
 async def insert_with_retry(pool, cluster_id, message, data):
     for attempt in range(1, DB_MAX_RETRIES + 1):
         try:
@@ -352,6 +356,7 @@ async def insert_with_retry(pool, cluster_id, message, data):
 # Kafka setup
 # ---------------------------------------------------------------------
 
+
 def create_consumer():
     logger.info("Connecting to Kafka: %s", KAFKA_BROKER)
 
@@ -368,6 +373,7 @@ def create_consumer():
 # ---------------------------------------------------------------------
 # Startup retry helper
 # ---------------------------------------------------------------------
+
 
 async def start_with_retry(operation_name, operation):
     for attempt in range(1, STARTUP_MAX_ATTEMPTS + 1):
@@ -403,6 +409,7 @@ async def start_with_retry(operation_name, operation):
 
             await asyncio.sleep(STARTUP_RETRY_DELAY_SECONDS)
 
+
 def create_producer():
     logger.info("Creating Kafka DLQ producer")
 
@@ -417,6 +424,7 @@ def create_producer():
 # ---------------------------------------------------------------------
 # DLQ publishing
 # ---------------------------------------------------------------------
+
 
 async def publish_to_dlq(
     producer,
@@ -467,6 +475,7 @@ async def publish_to_dlq(
 # Kafka offset commit
 # ---------------------------------------------------------------------
 
+
 async def commit_message(consumer, message):
     topic_partition = TopicPartition(message.topic, message.partition)
 
@@ -486,6 +495,7 @@ async def commit_message(consumer, message):
 # ---------------------------------------------------------------------
 # Message validation and batch processing
 # ---------------------------------------------------------------------
+
 
 def decode_ipfix_message(message):
     """Decode and validate one Kafka message without touching the database."""
@@ -626,6 +636,7 @@ async def process_batch(consumer, producer, pool, messages):
 # ---------------------------------------------------------------------
 # Partition workers and Kafka rebalance handling
 # ---------------------------------------------------------------------
+
 
 class PartitionWorkerManager(ConsumerRebalanceListener):
     def __init__(self, consumer, producer, pool, fatal_error):
@@ -821,6 +832,7 @@ class PartitionWorkerManager(ConsumerRebalanceListener):
 # Dispatcher
 # ---------------------------------------------------------------------
 
+
 async def dispatch_messages(consumer, worker_manager):
     # The dispatcher only routes messages. It does not process or commit.
     async for message in consumer:
@@ -846,6 +858,7 @@ async def dispatch_messages(consumer, worker_manager):
 # Main
 # ---------------------------------------------------------------------
 
+
 async def main():
     global HEALTH_READY, HEALTH_SHUTTING_DOWN
     HEALTH_READY = False
@@ -868,9 +881,9 @@ async def main():
             "0.0.0.0",
             HEALTH_PORT,
         )
-        
+
         logger.info("Health server listening on port %s", HEALTH_PORT)
-        
+
         # Kafka producer: direct startup, no application-level retry.
         await producer.start()
         producer_started = True
@@ -956,7 +969,7 @@ async def main():
 
         if producer_started:
             await producer.stop()
-        
+
         if health_server is not None:
             health_server.close()
             await health_server.wait_closed()
