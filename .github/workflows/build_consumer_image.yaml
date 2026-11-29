@@ -29,12 +29,14 @@ jobs:
           pip install pytest
 
       - name: Run IPFIX consumer unit tests
+        env:
+          PYTHONPATH: consumer
         run: |
           python -m pytest -v tests/test_consumer_unit.py
 
   build-and-push:
     if: startsWith(github.ref, 'refs/tags/v')
-    # needs: test   # temporarily disabled
+    needs: test
 
     runs-on: ubuntu-latest
 
