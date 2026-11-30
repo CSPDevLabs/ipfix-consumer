@@ -461,7 +461,7 @@ async def publish_to_dlq(
         timeout=30,
     )
 
-    logger.error(
+    logger.warning(
         "Published failed record to DLQ: cluster=%s "
         "source_topic=%s partition=%s offset=%s",
         cluster_id,
